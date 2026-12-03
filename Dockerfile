@@ -35,6 +35,7 @@ LABEL org.opencontainers.image.title="ScanSnap Home Docker" \
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN --mount=type=bind,source=docker/strip_wine_pe.py,target=/tmp/strip_wine_pe.py \
+    upg-pkg all && \
     add-pkg \
       wine \
       wine64 \
