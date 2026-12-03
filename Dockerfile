@@ -60,7 +60,9 @@ RUN --mount=type=bind,source=docker/strip_wine_pe.py,target=/tmp/strip_wine_pe.p
            /usr/share/wine/fonts/tahoma.ttf \
            /usr/share/wine/fonts/tahomabd.ttf \
            /usr/share/fonts/truetype/wine/tahoma.ttf \
-           /usr/share/fonts/truetype/wine/tahomabd.ttf
+           /usr/share/fonts/truetype/wine/tahomabd.ttf \
+           /usr/bin/pebble \
+           /var/lib/pebble
 
 RUN --mount=type=bind,source=docker/app-icon.png,target=/tmp/app-icon.png \
     install_app_icon.sh /tmp/app-icon.png
