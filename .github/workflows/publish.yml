@@ -9,17 +9,209 @@ on:
   pull_request:
     branches:
       - main
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "docker/**"
+      - "scripts/**"
+      - "src/**"
+      - ".github/workflows/publish.yml"
   schedule:
-    # Weekly Sunday rebuild to pick up Ubuntu 26.04, Wine, and jlesage/baseimage-gui security updates
+    # Weekly Sunday check (~5s); only rebuilds if the upstream base image has a new digest
     - cron: "0 4 * * 0"
   workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: "Force rebuild even if base image digest is unchanged"
+        type: boolean
+        required: false
+        default: true
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
   packages: write
 
+env:
+  BASE_IMAGE_REPO: jlesage/baseimage-gui
+  BASE_IMAGE_TAG: ubuntu-26.04-v4
+
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.eval.outputs.should_build }}
+      should_sync_readme: ${{ steps.eval.outputs.should_sync_readme }}
+      base_digest: ${{ steps.eval.outputs.base_digest }}
+      version: ${{ steps.eval.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Evaluate build trigger and upstream base digest
+        id: eval
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          CUR_SHA: ${{ github.sha }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import urllib.error
+          import urllib.request
+
+          ACCEPT = ", ".join([
+              "application/vnd.oci.image.index.v1+json",
+              "application/vnd.docker.distribution.manifest.list.v2+json",
+              "application/vnd.oci.image.manifest.v1+json",
+              "application/vnd.docker.distribution.manifest.v2+json",
+          ])
+
+          def http_json(url, headers=None):
+              req = urllib.request.Request(url, headers=headers or {})
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  raw = resp.read()
+                  return json.loads(raw.decode("utf-8")), resp.headers, raw
+
+          def fetch_base_digest(repo, tag):
+              tok_data, _, _ = http_json(
+                  f"https://auth.docker.io/token?service=registry.docker.io&scope=repository:{repo}:pull"
+              )
+              hdrs = {"Authorization": f"Bearer {tok_data['token']}", "Accept": ACCEPT}
+              url = f"https://registry-1.docker.io/v2/{repo}/manifests/{tag}"
+              req = urllib.request.Request(url, method="HEAD", headers=hdrs)
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  digest = resp.headers.get("Docker-Content-Digest")
+              if digest:
+                  return digest
+              _, hdr2, raw = http_json(url, headers=hdrs)
+              return hdr2.get("Docker-Content-Digest") or f"sha256:{hashlib.sha256(raw).hexdigest()}"
+
+          def fetch_published_base_digest(repo_lower):
+              try:
+                  tok_data, _, _ = http_json(
+                      f"https://ghcr.io/token?scope=repository:{repo_lower}:pull"
+                  )
+                  hdrs = {"Authorization": f"Bearer {tok_data['token']}", "Accept": ACCEPT}
+                  manifest, _, _ = http_json(
+                      f"https://ghcr.io/v2/{repo_lower}/manifests/latest", hdrs
+                  )
+                  if "manifests" in manifest:
+                      amd64 = next(
+                          (m for m in manifest["manifests"]
+                           if m.get("platform", {}).get("architecture") == "amd64"),
+                          manifest["manifests"][0],
+                      )
+                      manifest, _, _ = http_json(
+                          f"https://ghcr.io/v2/{repo_lower}/manifests/{amd64['digest']}", hdrs
+                      )
+                  cfg_digest = manifest["config"]["digest"]
+                  cfg, _, _ = http_json(
+                      f"https://ghcr.io/v2/{repo_lower}/blobs/{cfg_digest}",
+                      {"Authorization": f"Bearer {tok_data['token']}"},
+                  )
+                  return (cfg.get("config", {}).get("Labels") or {}).get(
+                      "org.opencontainers.image.base.digest", ""
+                  )
+              except Exception as exc:
+                  print(f"Could not read published GHCR base digest label: {exc}")
+                  return ""
+
+          def resolve_version(ref_type, ref_name):
+              if ref_type == "tag":
+                  return ref_name[1:] if ref_name.startswith("v") else ref_name
+              try:
+                  latest_tag = subprocess.check_output(
+                      ["git", "describe", "--tags", "--abbrev=0", "--match", "v*"],
+                      stderr=subprocess.DEVNULL,
+                      text=True,
+                  ).strip()
+                  if latest_tag:
+                      return latest_tag[1:] if latest_tag.startswith("v") else latest_tag
+              except Exception:
+                  pass
+              return datetime.datetime.now(datetime.timezone.utc).strftime("%y.%m.%d")
+
+          def is_image_path(path):
+              return (
+                  path in ("Dockerfile", ".dockerignore")
+                  or path.startswith(("docker/", "scripts/", "src/"))
+              )
+
+          base_repo = os.environ["BASE_IMAGE_REPO"]
+          base_tag = os.environ["BASE_IMAGE_TAG"]
+          base_digest = fetch_base_digest(base_repo, base_tag)
+          print(f"Upstream {base_repo}:{base_tag} digest = {base_digest}")
+
+          event = os.environ["EVENT_NAME"]
+          ref_type = os.environ["REF_TYPE"]
+          ref_name = os.environ["REF_NAME"]
+          version = resolve_version(ref_type, ref_name)
+
+          should_build = False
+          should_sync_readme = False
+
+          if event == "pull_request":
+              should_build = True
+          elif event == "push" and ref_type == "tag":
+              should_build = True
+              should_sync_readme = True
+          elif event == "push":
+              before = os.environ.get("BEFORE_SHA", "")
+              cur = os.environ.get("CUR_SHA", "")
+              if not before or set(before) == {"0"}:
+                  should_build = True
+                  should_sync_readme = True
+              else:
+                  try:
+                      changed = subprocess.check_output(
+                          ["git", "diff", "--name-only", before, cur], text=True
+                      ).splitlines()
+                  except Exception:
+                      changed = []
+                  print("Changed paths:", changed)
+                  if not changed:
+                      should_build = True
+                      should_sync_readme = True
+                  else:
+                      should_build = any(is_image_path(p) for p in changed)
+                      should_sync_readme = should_build or ("README.md" in changed)
+          elif event == "workflow_dispatch" and os.environ.get("FORCE_REBUILD") == "true":
+              should_build = True
+              should_sync_readme = True
+          else:
+              published_digest = fetch_published_base_digest(os.environ["GITHUB_REPO"].lower())
+              print(f"Published base digest label = {published_digest or '<none>'}")
+              if published_digest != base_digest:
+                  print("Base image updated -> scheduling rebuild.")
+                  should_build = True
+              else:
+                  print("Base image unchanged -> skipping rebuild.")
+
+          print(f"Decision: should_build={should_build}, should_sync_readme={should_sync_readme}, version={version}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"should_build={'true' if should_build else 'false'}\n")
+              fh.write(f"should_sync_readme={'true' if should_sync_readme else 'false'}\n")
+              fh.write(f"base_digest={base_digest}\n")
+              fh.write(f"version={version}\n")
+          PY
+
   build-and-test:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -27,15 +219,6 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
-
-      - name: Resolve version tag
-        id: ver
-        run: |
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-          else
-            echo "version=$(date -u +%y.%m.%d)" >> "$GITHUB_OUTPUT"
-          fi
 
       - name: Build local test image
         uses: docker/build-push-action@v7
@@ -45,7 +228,7 @@ jobs:
           load: true
           tags: scansnap-home:ci
           build-args: |
-            DOCKER_IMAGE_VERSION=${{ steps.ver.outputs.version }}
+            DOCKER_IMAGE_VERSION=${{ needs.check.outputs.version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -89,8 +272,8 @@ jobs:
           done
 
   publish:
-    needs: build-and-test
-    if: github.event_name != 'pull_request'
+    needs: [check, build-and-test]
+    if: needs.check.outputs.should_build == 'true' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -99,7 +282,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      - name: Prepare registries and version
+      - name: Prepare registries
         id: prep
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -122,12 +305,6 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-          else
-            echo "version=$(date -u +%y.%m.%d)" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v4
         with:
@@ -147,11 +324,16 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ${{ steps.prep.outputs.images }}
+          flavor: |
+            latest=auto
           tags: |
-            type=raw,value=latest,enable=${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+            type=raw,value=latest,enable={{is_default_branch}}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=sha,prefix=sha-
+            type=semver,pattern={{major}}
+          labels: |
+            org.opencontainers.image.base.name=docker.io/${{ env.BASE_IMAGE_REPO }}:${{ env.BASE_IMAGE_TAG }}
+            org.opencontainers.image.base.digest=${{ needs.check.outputs.base_digest }}
 
       - name: Build and push image
         uses: docker/build-push-action@v7
@@ -161,8 +343,151 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            DOCKER_IMAGE_VERSION=${{ steps.prep.outputs.version }}
+            DOCKER_IMAGE_VERSION=${{ needs.check.outputs.version }}
           cache-from: type=gha
+
+      - name: Prune legacy sha-* tags
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          DOCKERHUB_ENABLED: ${{ steps.prep.outputs.dockerhub }}
+          DOCKERHUB_USER: ${{ steps.prep.outputs.dockerhub_user }}
+          DOCKERHUB_REPO: ${{ steps.prep.outputs.dockerhub_repo }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          def api_req(url, method="GET", headers=None, body=None):
+              data = json.dumps(body).encode("utf-8") if body is not None else None
+              hdrs = dict(headers or {})
+              if data is not None and "Content-Type" not in hdrs:
+                  hdrs["Content-Type"] = "application/json"
+              req = urllib.request.Request(url, data=data, method=method, headers=hdrs)
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  raw = resp.read()
+                  return resp.status, (json.loads(raw.decode("utf-8")) if raw else None)
+
+          # 1. Clean GHCR package versions that only have sha-* tags or are untagged
+          owner = os.environ["REPO_OWNER"]
+          pkg = urllib.parse.quote(os.environ["REPO_NAME"].lower(), safe="")
+          gh_hdrs = {
+              "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+          }
+          base_path = None
+          for scope in ("users", "orgs"):
+              try:
+                  api_req(f"https://api.github.com/{scope}/{owner}/packages/container/{pkg}", headers=gh_hdrs)
+                  base_path = f"https://api.github.com/{scope}/{owner}/packages/container/{pkg}"
+                  break
+              except urllib.error.HTTPError:
+                  continue
+
+          if not base_path:
+              print("[ghcr] Package endpoint not accessible, skipping cleanup.")
+          else:
+              to_delete = []
+              page = 1
+              while True:
+                  _, versions = api_req(f"{base_path}/versions?per_page=100&page={page}", headers=gh_hdrs)
+                  if not versions:
+                      break
+                  for v in versions:
+                      tags = (v.get("metadata") or {}).get("container", {}).get("tags") or []
+                      if len(tags) == 0 or all(t.startswith("sha-") for t in tags):
+                          to_delete.append((v["id"], tags))
+                  if len(versions) < 100:
+                      break
+                  page += 1
+              print(f"[ghcr] Deleting {len(to_delete)} untagged/sha-* versions...")
+              for vid, tags in to_delete:
+                  try:
+                      status, _ = api_req(f"{base_path}/versions/{vid}", method="DELETE", headers=gh_hdrs)
+                      print(f"  [ghcr] deleted {vid} tags={tags} -> HTTP {status}")
+                  except urllib.error.HTTPError as exc:
+                      print(f"  [ghcr] warn deleting {vid} tags={tags}: HTTP {exc.code}")
+
+          # 2. Clean Docker Hub sha-* tags
+          if os.environ.get("DOCKERHUB_ENABLED") == "true":
+              dh_user = os.environ["DOCKERHUB_USER"]
+              dh_repo = os.environ["DOCKERHUB_REPO"]
+              dh_secret = os.environ["DOCKERHUB_TOKEN"]
+              auth_hdr = None
+              for endpoint, payload, scheme in (
+                  ("https://hub.docker.com/v2/auth/token", {"identifier": dh_user, "secret": dh_secret}, "Bearer"),
+                  ("https://hub.docker.com/v2/users/login/", {"username": dh_user, "password": dh_secret}, "JWT"),
+              ):
+                  try:
+                      _, data = api_req(endpoint, method="POST", body=payload)
+                      tok = (data or {}).get("access_token") or (data or {}).get("token")
+                      if tok:
+                          auth_hdr = {"Authorization": f"{scheme} {tok}", "Accept": "application/json"}
+                          break
+                  except urllib.error.HTTPError as exc:
+                      print(f"[dockerhub] auth via {endpoint} returned HTTP {exc.code}")
+
+              if not auth_hdr:
+                  print("[dockerhub] Could not obtain Hub API token, skipping cleanup.")
+              else:
+                  tags_list = []
+                  next_url = f"https://hub.docker.com/v2/repositories/{dh_repo}/tags?page_size=100"
+                  while next_url:
+                      _, page_data = api_req(next_url, headers=auth_hdr)
+                      tags_list.extend((page_data or {}).get("results") or [])
+                      next_url = (page_data or {}).get("next")
+                  latest_digest = next(
+                      (t.get("digest") for t in tags_list if t.get("name") == "latest"),
+                      None,
+                  )
+                  sha_tags = [
+                      t for t in tags_list
+                      if (t.get("name") or "").startswith("sha-")
+                      and (not latest_digest or t.get("digest") != latest_digest)
+                  ]
+                  print(f"[dockerhub] Deleting {len(sha_tags)} legacy sha-* tags...")
+                  for t in sha_tags:
+                      tname = t["name"]
+                      try:
+                          status, _ = api_req(
+                              f"https://hub.docker.com/v2/repositories/{dh_repo}/tags/{urllib.parse.quote(tname, safe='')}/",
+                              method="DELETE",
+                              headers=auth_hdr,
+                          )
+                          print(f"  [dockerhub] deleted {tname} -> HTTP {status}")
+                      except urllib.error.HTTPError as exc:
+                          print(f"  [dockerhub] warn deleting {tname}: HTTP {exc.code}")
+          PY
+
+  sync-readme:
+    needs: [check, publish]
+    if: always() && github.event_name != 'pull_request' && needs.check.outputs.should_sync_readme == 'true' && (needs.publish.result == 'success' || needs.publish.result == 'skipped')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Prepare Docker Hub repository
+        id: prep
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [[ -n "${DOCKERHUB_USERNAME}" && -n "${DOCKERHUB_TOKEN}" ]]; then
+            dh_lower="$(echo "${DOCKERHUB_USERNAME}" | tr '[:upper:]' '[:lower:]')"
+            echo "dockerhub=true" >> "$GITHUB_OUTPUT"
+            echo "dockerhub_user=${dh_lower}" >> "$GITHUB_OUTPUT"
+            echo "dockerhub_repo=${dh_lower}/scansnap-home" >> "$GITHUB_OUTPUT"
+          else
+            echo "dockerhub=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Update Docker Hub repository overview (optional)
         if: steps.prep.outputs.dockerhub == 'true'
